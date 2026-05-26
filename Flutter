@@ -1,0 +1,504 @@
+// Umbra EDP MVP - Flutter
+// Features: PIN login, decoy mode, encrypted local notes, SOS SMS with GPS
+
+/*
+SETUP
+1. Create project:
+   flutter create umbra_edp
+   cd umbra_edp
+
+2. Add dependencies in pubspec.yaml:
+
+dependencies:
+  flutter:
+    sdk: flutter
+  shared_preferences: ^2.2.3
+  flutter_secure_storage: ^9.2.2
+  encrypt: ^5.0.3
+  geolocator: ^12.0.0
+  url_launcher: ^6.3.0
+
+3. Android permissions in android/app/src/main/AndroidManifest.xml:
+
+<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+<uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+<uses-permission android:name="android.permission.SEND_SMS" />
+
+4. Replace lib/main.dart with this file.
+*/
+
+import 'dart:convert';
+import 'package:encrypt/encrypt.dart' as enc;
+import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+void main() {
+  runApp(const UmbraApp());
+}
+
+class UmbraApp extends StatelessWidget {
+  const UmbraApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'Umbra EDP',
+      theme: ThemeData(
+        useMaterial3: true,
+        colorSchemeSeed: Colors.black,
+      ),
+      home: const UmbraHome(),
+    );
+  }
+}
+
+class UmbraHome extends StatefulWidget {
+  const UmbraHome({super.key});
+
+  @override
+  State<UmbraHome> createState() => _UmbraHomeState();
+}
+
+class _UmbraHomeState extends State<UmbraHome> {
+  final FlutterSecureStorage secureStorage = const FlutterSecureStorage();
+
+  static const String realPinKey = 'UMBRA_REAL_PIN';
+  static const String decoyPinKey = 'UMBRA_DECOY_PIN';
+  static const String emergencyContactKey = 'UMBRA_EMERGENCY_CONTACT';
+  static const String encryptedNoteKey = 'UMBRA_ENCRYPTED_NOTE';
+
+  String screen = 'login';
+  String realPin = '2468';
+  String decoyPin = '0000';
+  String emergencyContact = '';
+  String pinInput = '';
+  String note = '';
+  String savedNote = '';
+
+  final TextEditingController pinController = TextEditingController();
+  final TextEditingController noteController = TextEditingController();
+  final TextEditingController contactController = TextEditingController();
+  final TextEditingController realPinController = TextEditingController();
+  final TextEditingController decoyPinController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    loadSettings();
+  }
+
+  @override
+  void dispose() {
+    pinController.dispose();
+    noteController.dispose();
+    contactController.dispose();
+    realPinController.dispose();
+    decoyPinController.dispose();
+    super.dispose();
+  }
+
+  Future<void> loadSettings() async {
+    final storedRealPin = await secureStorage.read(key: realPinKey);
+    final storedDecoyPin = await secureStorage.read(key: decoyPinKey);
+    final storedContact = await secureStorage.read(key: emergencyContactKey);
+
+    setState(() {
+      realPin = storedRealPin ?? '2468';
+      decoyPin = storedDecoyPin ?? '0000';
+      emergencyContact = storedContact ?? '';
+      contactController.text = emergencyContact;
+      realPinController.text = realPin;
+      decoyPinController.text = decoyPin;
+    });
+  }
+
+  Future<void> saveSettings() async {
+    if (realPinController.text.length < 4 || decoyPinController.text.length < 4) {
+      showMessage('PINs must be at least 4 digits.');
+      return;
+    }
+
+    await secureStorage.write(key: realPinKey, value: realPinController.text.trim());
+    await secureStorage.write(key: decoyPinKey, value: decoyPinController.text.trim());
+    await secureStorage.write(key: emergencyContactKey, value: contactController.text.trim());
+
+    setState(() {
+      realPin = realPinController.text.trim();
+      decoyPin = decoyPinController.text.trim();
+      emergencyContact = contactController.text.trim();
+      screen = 'home';
+    });
+
+    showMessage('Settings saved successfully.');
+  }
+
+  Future<void> login() async {
+    final enteredPin = pinController.text.trim();
+
+    if (enteredPin == realPin) {
+      pinController.clear();
+      await loadEncryptedNote();
+      setState(() => screen = 'home');
+      return;
+    }
+
+    if (enteredPin == decoyPin) {
+      pinController.clear();
+      setState(() => screen = 'decoy');
+      return;
+    }
+
+    pinController.clear();
+    showMessage('Invalid PIN. Please try again.');
+  }
+
+  enc.Key makeKey(String pin) {
+    final padded = pin.padRight(32, '0').substring(0, 32);
+    return enc.Key.fromUtf8(padded);
+  }
+
+  String encryptText(String plainText) {
+    final key = makeKey(realPin);
+    final iv = enc.IV.fromSecureRandom(16);
+    final encrypter = enc.Encrypter(enc.AES(key));
+    final encrypted = encrypter.encrypt(plainText, iv: iv);
+
+    return jsonEncode({
+      'iv': iv.base64,
+      'data': encrypted.base64,
+    });
+  }
+
+  String decryptText(String encryptedJson) {
+    try {
+      final decoded = jsonDecode(encryptedJson) as Map<String, dynamic>;
+      final key = makeKey(realPin);
+      final iv = enc.IV.fromBase64(decoded['iv']);
+      final encrypted = enc.Encrypted.fromBase64(decoded['data']);
+      final encrypter = enc.Encrypter(enc.AES(key));
+      return encrypter.decrypt(encrypted, iv: iv);
+    } catch (_) {
+      return '';
+    }
+  }
+
+  Future<void> saveEncryptedNote() async {
+    final prefs = await SharedPreferences.getInstance();
+    final encrypted = encryptText(noteController.text);
+    await prefs.setString(encryptedNoteKey, encrypted);
+
+    setState(() {
+      savedNote = noteController.text;
+    });
+
+    showMessage('Secure note encrypted and saved locally.');
+  }
+
+  Future<void> loadEncryptedNote() async {
+    final prefs = await SharedPreferences.getInstance();
+    final encrypted = prefs.getString(encryptedNoteKey);
+
+    if (encrypted == null) return;
+
+    final decrypted = decryptText(encrypted);
+
+    setState(() {
+      savedNote = decrypted;
+      noteController.text = decrypted;
+    });
+  }
+
+  Future<void> clearLocalNote() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Clear secure note?'),
+        content: const Text('This will remove the encrypted note stored on this device.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Clear'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(encryptedNoteKey);
+
+    setState(() {
+      noteController.clear();
+      savedNote = '';
+    });
+
+    showMessage('Local encrypted note cleared.');
+  }
+
+  Future<void> sendSos() async {
+    if (emergencyContact.trim().isEmpty) {
+      showMessage('Please add an emergency contact first.');
+      return;
+    }
+
+    bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
+    if (!serviceEnabled) {
+      showMessage('Please enable location services.');
+      return;
+    }
+
+    LocationPermission permission = await Geolocator.checkPermission();
+    if (permission == LocationPermission.denied) {
+      permission = await Geolocator.requestPermission();
+    }
+
+    if (permission == LocationPermission.denied || permission == LocationPermission.deniedForever) {
+      showMessage('Location permission is required to send GPS coordinates.');
+      return;
+    }
+
+    final position = await Geolocator.getCurrentPosition(
+      desiredAccuracy: LocationAccuracy.high,
+    );
+
+    final mapsLink = 'https://maps.google.com/?q=${position.latitude},${position.longitude}';
+    final message = Uri.encodeComponent(
+      'UMBRA SOS: I may need urgent assistance. My location: $mapsLink',
+    );
+
+    final smsUri = Uri.parse('sms:$emergencyContact?body=$message');
+
+    if (await canLaunchUrl(smsUri)) {
+      await launchUrl(smsUri);
+    } else {
+      showMessage('Could not open SMS app.');
+    }
+  }
+
+  void showMessage(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  Widget loginScreen() {
+    return Scaffold(
+      body: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'Calculator',
+                style: TextStyle(fontSize: 32, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              const Text('Enter PIN to continue'),
+              const SizedBox(height: 20),
+              TextField(
+                controller: pinController,
+                keyboardType: TextInputType.number,
+                obscureText: true,
+                decoration: const InputDecoration(
+                  border: OutlineInputBorder(),
+                  labelText: 'PIN',
+                ),
+              ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: login,
+                child: const Text('Continue'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget decoyScreen() {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Calculator')),
+      body: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.all(24),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: Colors.black12),
+              ),
+              alignment: Alignment.centerRight,
+              child: const Text('0', style: TextStyle(fontSize: 48)),
+            ),
+            const SizedBox(height: 20),
+            OutlinedButton(
+              onPressed: () => setState(() => screen = 'login'),
+              child: const Text('Exit'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget settingsScreen() {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Umbra Settings')),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
+            TextField(
+              controller: contactController,
+              keyboardType: TextInputType.phone,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                labelText: 'Emergency Phone Number',
+                hintText: '+2547XXXXXXXX',
+              ),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: realPinController,
+              keyboardType: TextInputType.number,
+              obscureText: true,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                labelText: 'Real PIN',
+              ),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: decoyPinController,
+              keyboardType: TextInputType.number,
+              obscureText: true,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                labelText: 'Decoy PIN',
+              ),
+            ),
+            const SizedBox(height: 20),
+            FilledButton(
+              onPressed: saveSettings,
+              child: const Text('Save Settings'),
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton(
+              onPressed: () => setState(() => screen = 'home'),
+              child: const Text('Back'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget homeScreen() {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Umbra EDP'),
+        actions: [
+          IconButton(
+            onPressed: () => setState(() => screen = 'settings'),
+            icon: const Icon(Icons.settings),
+          ),
+          IconButton(
+            onPressed: () => setState(() => screen = 'login'),
+            icon: const Icon(Icons.lock),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(20),
+          children: [
+            const Text(
+              'Emergency Data Protection',
+              style: TextStyle(fontSize: 24, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            const Text('Use the SOS button only when you need urgent assistance.'),
+            const SizedBox(height: 20),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 18),
+                backgroundColor: Colors.black,
+              ),
+              onPressed: sendSos,
+              icon: const Icon(Icons.warning),
+              label: const Text('SEND SOS'),
+            ),
+            const SizedBox(height: 24),
+            TextField(
+              controller: noteController,
+              maxLines: 8,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                labelText: 'Secure Local Note',
+                hintText: 'Write sensitive notes here...',
+              ),
+            ),
+            const SizedBox(height: 12),
+            FilledButton(
+              onPressed: saveEncryptedNote,
+              child: const Text('Encrypt & Save Note'),
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton(
+              onPressed: clearLocalNote,
+              child: const Text('Clear Local Note'),
+            ),
+            if (savedNote.isNotEmpty) ...[
+              const SizedBox(height: 20),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'Saved Note Preview',
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(savedNote),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    switch (screen) {
+      case 'home':
+        return homeScreen();
+      case 'decoy':
+        return decoyScreen();
+      case 'settings':
+        return settingsScreen();
+      case 'login':
+      default:
+        return loginScreen();
+    }
+  }
+}
